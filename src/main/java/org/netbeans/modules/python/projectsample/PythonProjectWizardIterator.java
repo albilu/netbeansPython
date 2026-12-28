@@ -4,7 +4,6 @@ import java.awt.Component;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -107,8 +106,7 @@ public class PythonProjectWizardIterator
             PythonCreateVEnvAction.createEnv((PythonProject) owner, python, venv);
             Properties prop = PythonUtility.getProperties(owner, false);
             prop.setProperty("nbproject.virtualmanager", venv);
-            prop.store(new FileWriter(FileUtil.toFile(owner.getProjectDirectory()
-                    .getFileObject("nbproject/project.properties"))), null);
+            PythonUtility.storeProperties(owner, prop);
         }
 
         resultSet.add(dir.getFileObject("main.py"));

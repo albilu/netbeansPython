@@ -11,6 +11,7 @@ import org.apache.commons.text.StringEscapeUtils;
 import org.javatuples.Quartet;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.netbeans.modules.python.PythonLspConfiguration;
 import org.netbeans.modules.python.PythonUtility;
 import org.openide.util.Exceptions;
 import org.openide.util.Pair;
@@ -87,6 +88,8 @@ public class PythonPlatformManager {
     private static void savePlaltformJson(JSONArray array) {
         try {
             Files.writeString(getPlatformFile().toPath(), array.toString());
+            // Servers that use the default platform need its new interpreter.
+            PythonLspConfiguration.platformsChanged();
         } catch (IOException ex) {
             Exceptions.printStackTrace(ex);
         }

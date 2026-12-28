@@ -5,8 +5,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -15,12 +19,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiPredicate;
 import org.eclipse.lsp4j.DidChangeConfigurationParams;
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams;
 import org.eclipse.lsp4j.InitializeResult;
 import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.services.LanguageServer;
 import org.eclipse.lsp4j.services.WorkspaceService;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -28,6 +39,7 @@ import org.netbeans.api.project.Project;
 import org.netbeans.modules.lsp.client.LSPBindings;
 import org.netbeans.modules.lsp.client.LanguageServerProviderAccessor;
 import org.netbeans.modules.lsp.client.spi.LanguageServerProvider.LanguageServerDescription;
+import org.netbeans.modules.python.options.PythonPlatformManager;
 import org.openide.filesystems.FileObject;
 import org.openide.filesystems.FileUtil;
 import org.openide.util.Lookup;
@@ -42,6 +54,29 @@ public class PythonLspConfigurationTest {
 
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    /** Keeps this test's servers reachable, as NetBeans does while they are in use. */
+    private final List<Object> servers = new ArrayList<>();
+    /** Interpreters the replaced Jedi check was asked about, and the env_vars it got. */
+    private final List<String> jediChecks = new CopyOnWriteArrayList<>();
+    private final List<Map<?, ?>> jediEnvVars = new ArrayList<>();
+    private BiPredicate<String, Map<?, ?>> realJediCheck;
+
+    @Before
+    public void replaceJediCheck() {
+        // pylsp's Jedi is not available here; PythonLspInterpreterIntegrationTest uses the real check.
+        realJediCheck = PythonLspConfiguration.jediCheck;
+        PythonLspConfiguration.jediCheck = (interpreter, envVars) -> {
+            jediChecks.add(interpreter);
+            jediEnvVars.add(envVars);
+            return !interpreter.contains("unsupported");
+        };
+    }
+
+    @After
+    public void restoreJediCheck() {
+        PythonLspConfiguration.jediCheck = realJediCheck;
+    }
 
     @Test
     public void configurationSetsTheInterpreterWithoutChangingTheGlobalSettings() {
@@ -113,6 +148,121 @@ public class PythonLspConfigurationTest {
             assertNull(PythonLspConfiguration.interpreter(project(""), Map.of()));
             assertNull("A folder is not an interpreter",
                     PythonLspConfiguration.interpreter(project(temporaryFolder.getRoot().toString()), Map.of()));
+        });
+    }
+
+    @Test
+    public void nonExecutableInterpreterIsNotSentBecauseJediCannotStartIt() throws Exception {
+        String python = interpreterFile("not executable");
+        File file = new File(python);
+        Assume.assumeTrue("The file system has execute permissions",
+                file.setExecutable(false, false) && !file.canExecute());
+        withDefaultPlatform(python, () -> {
+            assertNull(PythonLspConfiguration.interpreter(project(python), Map.of()));
+            assertNull("Default platform", PythonLspConfiguration.interpreter(project(""), Map.of()));
+        });
+        assertTrue("Rejected before asking Jedi", jediChecks.isEmpty());
+    }
+
+    @Test
+    public void interpreterThatJediCannotUseIsNotSent() throws Exception {
+        String python = interpreterFile("unsupported Python 3.9");
+        withDefaultPlatform(python, () -> {
+            assertNull(PythonLspConfiguration.interpreter(project(python), Map.of()));
+            assertNull("Default platform", PythonLspConfiguration.interpreter(project(""), Map.of()));
+        });
+        assertEquals(List.of(python, python), jediChecks);
+    }
+
+    @Test
+    public void jediIsCheckedWithTheEnvVarsPylspWillUse() throws Exception {
+        String python = interpreterFile("env vars");
+        assertEquals(python, PythonLspConfiguration.interpreter(project(python), PythonLspConfiguration.readSettings()));
+        Map<String, Object> custom = Map.of("plugins", Map.of("jedi", Map.of("env_vars", Map.of("A", "1"))));
+        assertEquals(python, PythonLspConfiguration.interpreter(project(python), custom));
+        assertEquals("The default empty env_vars are not sent, so pylsp uses its own environment",
+                Arrays.asList(null, Map.of("A", "1")), jediEnvVars);
+    }
+
+    @Test
+    public void nonAsciiInterpreterSavedByProjectPropertiesReachesTheServer() throws Exception {
+        String python = interpreterFile("café 日本 environment");
+        Project project = diskProject("projet été");
+        // As the General panel saves the selected interpreter,
+        Properties general = PythonUtility.getProperties(project, true);
+        general.setProperty("nbproject.python_path", python);
+        PythonUtility.storeProperties(project, general);
+        // and another panel then saves its own setting.
+        Properties run = PythonUtility.getProperties(project, true);
+        run.setProperty("nbproject.run.params", "--naïve");
+        PythonUtility.storeProperties(project, run);
+
+        assertEquals(python, PythonLspConfiguration.projectInterpreter(project));
+        assertEquals("--naïve", PythonUtility.getProperties(project, true).getProperty("nbproject.run.params"));
+        List<DidChangeConfigurationParams> messages = new ArrayList<>();
+        PythonLspConfiguration.configure(bindings(messages), project, Map.of());
+        assertEquals(python, environment(messages.get(0)));
+    }
+
+    @Test
+    public void projectPropertiesAreSavedInTheStandardEscapedFormat() throws Exception {
+        Project project = diskProject("escaped");
+        Properties properties = new Properties();
+        properties.setProperty("nbproject.python_path", "/opt/café/bin/python");
+        PythonUtility.storeProperties(project, properties);
+
+        byte[] saved = Files.readAllBytes(PythonUtility.createProperties(project).toPath());
+        String text = new String(saved, StandardCharsets.ISO_8859_1);
+        assertTrue(text, text.chars().allMatch(c -> c < 0x80));
+        assertTrue(text, text.contains("caf\\u00E9"));
+        Properties earlierReader = new Properties();
+        earlierReader.load(new ByteArrayInputStream(saved));
+        assertEquals("Earlier versions read it too", "/opt/café/bin/python",
+                earlierReader.getProperty("nbproject.python_path"));
+    }
+
+    @Test
+    public void projectPropertiesSavedByEarlierVersionsAreRead() throws Exception {
+        String python = "/opt/café/bin/python";
+        String line = "nbproject.python_path=" + python + "\n";
+        assertEquals("UTF-8, as FileWriter saved it on JDK 18 and later",
+                python, projectInterpreter(line.getBytes(StandardCharsets.UTF_8)));
+        assertEquals("Escaped, as NetBeans and this version save it", python,
+                projectInterpreter("nbproject.python_path=/opt/caf\\u00e9/bin/python\n".getBytes(StandardCharsets.US_ASCII)));
+        assertEquals("ISO-8859-1, as before", python, projectInterpreter(line.getBytes(StandardCharsets.ISO_8859_1)));
+    }
+
+    @Test
+    public void changingTheDefaultPlatformReconfiguresTheServersThatUseIt() throws Exception {
+        String first = interpreterFile("first default");
+        String second = interpreterFile("second default");
+        String own = interpreterFile("own");
+        withPlatforms(List.of(first, second), first, () -> {
+            List<DidChangeConfigurationParams> usingDefault = new ArrayList<>();
+            List<DidChangeConfigurationParams> outsideProjects = new ArrayList<>();
+            List<DidChangeConfigurationParams> usingOwn = new ArrayList<>();
+            start(project(""), usingDefault);
+            start(null, outsideProjects);
+            start(project(own), usingOwn);
+            assertEquals(first, environment(last(usingDefault)));
+
+            platformAction("setSelected", second, "true"); // Make Default
+            PythonLspConfiguration.waitForPendingUpdates();
+            assertEquals(second, environment(last(usingDefault)));
+            assertEquals(second, environment(last(outsideProjects)));
+            assertEquals(own, environment(last(usingOwn)));
+
+            int sent = usingDefault.size();
+            PythonPlatformManager.setName(second, "renamed");
+            PythonLspConfiguration.waitForPendingUpdates();
+            assertEquals("Nothing is sent while the default stays the same", sent, usingDefault.size());
+
+            platformAction("delete", second); // Remove the default
+            PythonLspConfiguration.waitForPendingUpdates();
+            String fallback = PythonUtility.getPlatformPythonExe(); // The first Python on the PATH, if any
+            assertEquals(sent + 1, usingDefault.size());
+            assertEquals(fallback.isBlank() ? null : fallback, environment(last(usingDefault)));
+            assertEquals(own, environment(last(usingOwn)));
         });
     }
 
@@ -239,6 +389,44 @@ public class PythonLspConfigurationTest {
         assertTrue("A failed server must not receive startup configuration", messages.isEmpty());
     }
 
+    @Test
+    public void runningServerIsNotKeptReachableUntilItsProcessExits() throws Exception {
+        // The JDK keeps the exit callbacks of a running process reachable; so does this test.
+        Process process = process();
+        LanguageServerDescription description = LanguageServerDescription.create(
+                process.getInputStream(), process.getOutputStream(), process);
+        Project project = project(interpreterFile("released"));
+        List<DidChangeConfigurationParams> messages = new ArrayList<>();
+        LSPBindings bindings = bindings(messages);
+        PythonLspConfiguration.serverStarted(project, description);
+        LanguageServerProviderAccessor.getINSTANCE().setBindings(description, bindings);
+        PythonLspConfiguration.configurePendingServers();
+        PythonLspConfiguration.waitForPendingUpdates();
+        assertEquals(1, messages.size());
+
+        Reference<LSPBindings> releasedBindings = new WeakReference<>(bindings);
+        Reference<LanguageServerDescription> releasedDescription = new WeakReference<>(description);
+        Reference<Project> releasedProject = new WeakReference<>(project);
+        bindings = null;
+        description = null;
+        project = null;
+        assertCollected("NetBeans can stop the idle server", releasedBindings);
+        assertCollected("description", releasedDescription);
+        assertCollected("project", releasedProject);
+        assertTrue(process.isAlive());
+    }
+
+    private static void assertCollected(String message, Reference<?> reference) throws Exception {
+        for (int i = 0; i < 100 && reference.get() != null; i++) {
+            // Lets the server list drop entries whose bindings were collected.
+            PythonLspConfiguration.configureRunningServers(Map.of());
+            PythonLspConfiguration.waitForPendingUpdates();
+            System.gc();
+            Thread.sleep(10);
+        }
+        assertNull(message, reference.get());
+    }
+
     private static Process process() {
         CompletableFuture<Process> exited = new CompletableFuture<>();
         return new Process() {
@@ -255,8 +443,10 @@ public class PythonLspConfigurationTest {
 
     private void start(Project project, List<DidChangeConfigurationParams> messages) throws Exception {
         LanguageServerDescription description = description();
+        LSPBindings bindings = bindings(messages);
+        servers.add(bindings);
         PythonLspConfiguration.serverStarted(project, description);
-        LanguageServerProviderAccessor.getINSTANCE().setBindings(description, bindings(messages));
+        LanguageServerProviderAccessor.getINSTANCE().setBindings(description, bindings);
         PythonLspConfiguration.configurePendingServers();
         PythonLspConfiguration.waitForPendingUpdates();
     }
@@ -266,11 +456,20 @@ public class PythonLspConfigurationTest {
     }
 
     private static void withDefaultPlatform(String python, Check check) throws Exception {
+        withPlatforms(List.of(python), python, check);
+    }
+
+    private static void withPlatforms(List<String> pythons, String defaultPython, Check check) throws Exception {
         Path platforms = PythonUtility.PLATFORMS.toPath();
         byte[] previous = Files.exists(platforms) ? Files.readAllBytes(platforms) : null;
         try {
             Files.createDirectories(platforms.getParent());
-            Files.writeString(platforms, "[{\"cmd\":\"" + python.replace("\\", "\\\\") + "\",\"state\":\"true\"}]");
+            JSONArray list = new JSONArray();
+            for (String python : pythons) {
+                list.put(new JSONObject(Map.of("cmd", python, "name", "Python", "version", "Python 3",
+                        "state", String.valueOf(python.equals(defaultPython)))));
+            }
+            Files.writeString(platforms, list.toString());
             check.run();
         } finally {
             if (previous == null) {
@@ -281,10 +480,37 @@ public class PythonLspConfigurationTest {
         }
     }
 
+    /** Runs an action of the Python Platform options, as its buttons do. */
+    private static void platformAction(String name, String... arguments) throws Exception {
+        Class<?>[] types = new Class<?>[arguments.length];
+        Arrays.fill(types, String.class);
+        Method action = PythonPlatformManager.class.getDeclaredMethod(name, types);
+        action.setAccessible(true);
+        action.invoke(null, (Object[]) arguments);
+    }
+
     private String interpreterFile(String name) throws Exception {
         File file = new File(temporaryFolder.newFolder(name, "bin"), "python");
         assertTrue(file.createNewFile());
+        assertTrue(file.setExecutable(true));
         return file.getPath();
+    }
+
+    private Project diskProject(String name) throws Exception {
+        FileObject directory = FileUtil.toFileObject(FileUtil.normalizeFile(temporaryFolder.newFolder(name)));
+        return new Project() {
+            @Override public FileObject getProjectDirectory() { return directory; }
+            @Override public Lookup getLookup() { return Lookup.EMPTY; }
+        };
+    }
+
+    private static String projectInterpreter(byte[] properties) throws Exception {
+        Project project = project("");
+        try (OutputStream output = project.getProjectDirectory()
+                .getFileObject("nbproject/project.properties").getOutputStream()) {
+            output.write(properties);
+        }
+        return PythonLspConfiguration.projectInterpreter(project);
     }
 
     private static Project project(String interpreter) throws Exception {
@@ -356,5 +582,11 @@ public class PythonLspConfigurationTest {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> jedi(DidChangeConfigurationParams params) {
         return (Map<String, Object>) plugins(params).get("jedi");
+    }
+
+    private static Object environment(DidChangeConfigurationParams params) {
+        Map<String, Object> plugins = plugins(params);
+        Object jedi = plugins == null ? null : plugins.get("jedi");
+        return jedi instanceof Map ? ((Map<?, ?>) jedi).get("environment") : null;
     }
 }

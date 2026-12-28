@@ -5,7 +5,13 @@ import com.google.common.collect.Maps;
 import java.awt.event.ActionEvent;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.StringReader;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -202,7 +208,9 @@ public class PythonUtility {
                     File toFile = FileUtil.toFile(fileObject1);
                     Properties appProps = new Properties();
                     if (toFile != null) {
-                        appProps.load(new FileInputStream(toFile));
+                        try (InputStream input = new FileInputStream(toFile)) {
+                            appProps.putAll(loadProperties(input));
+                        }
                         String property = appProps.getProperty("nbproject.python_path");
                         return (property == null || property.isBlank())
                                 ? (PythonUtility.isPoetry((PythonProject) owner)
@@ -305,10 +313,43 @@ public class PythonUtility {
         Properties prop = new Properties();
         if (OpenProjects.getDefault().isProjectOpen(project) || isCreating) {
             File file = createProperties(project);
-            prop.load(new FileInputStream(file));
+            try (InputStream input = new FileInputStream(file)) {
+                prop.putAll(loadProperties(input));
+            }
         }
         return prop;
 
+    }
+
+    /**
+     * Reads nbproject/project.properties. Earlier versions saved it in the
+     * platform encoding (UTF-8 since JDK 18) but read it as ISO-8859-1, which
+     * garbled non-ASCII values such as interpreter paths. Files that are valid
+     * UTF-8 are read as UTF-8, others as ISO-8859-1 as before; Unicode escapes
+     * are read either way.
+     */
+    public static Properties loadProperties(InputStream input) throws IOException {
+        byte[] bytes = input.readAllBytes();
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException ex) {
+            text = new String(bytes, StandardCharsets.ISO_8859_1);
+        }
+        Properties properties = new Properties();
+        properties.load(new StringReader(text));
+        return properties;
+    }
+
+    /**
+     * Saves nbproject/project.properties in the standard properties format:
+     * ISO-8859-1 with Unicode escapes, so ASCII only, which every reader
+     * decodes the same way.
+     */
+    public static void storeProperties(@NonNull Project project, Properties properties) throws IOException {
+        try (OutputStream output = new FileOutputStream(createProperties(project))) {
+            properties.store(output, null);
+        }
     }
 
     public static String getVersion(String projectPythonExe) throws IOException {

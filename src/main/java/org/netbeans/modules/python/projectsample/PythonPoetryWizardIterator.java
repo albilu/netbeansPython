@@ -2,7 +2,6 @@ package org.netbeans.modules.python.projectsample;
 
 import java.awt.Component;
 import java.io.File;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.text.MessageFormat;
 import java.util.Enumeration;
@@ -109,8 +108,7 @@ public class PythonPoetryWizardIterator implements WizardDescriptor./*Progress*/
 
         prop.setProperty("nbproject.python_path",
                 PythonUtility.getPoetryPythonPath(python, owner.getProjectDirectory()) /*python*/);
-        prop.store(new FileWriter(FileUtil.toFile(owner.getProjectDirectory()
-                .getFileObject("nbproject/project.properties"))), null);
+        PythonUtility.storeProperties(owner, prop);
 
         FileObject configFile = FileUtil.getConfigFile("Templates/Python/Python.py");
         DataObject dtemplate = DataObject.find(configFile);

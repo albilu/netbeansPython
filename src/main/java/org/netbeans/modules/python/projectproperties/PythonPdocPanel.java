@@ -1,6 +1,5 @@
 package org.netbeans.modules.python.projectproperties;
 
-import java.io.FileWriter;
 import java.io.IOException;
 import java.util.Properties;
 import javax.swing.event.DocumentEvent;
@@ -8,7 +7,6 @@ import javax.swing.event.DocumentListener;
 import org.netbeans.modules.python.PythonUtility;
 import org.netbeans.modules.python.project.PythonProject;
 import org.netbeans.modules.python.project.PythonProjectStateHandler;
-import org.openide.filesystems.FileUtil;
 import org.openide.util.Exceptions;
 
 /**
@@ -90,8 +88,7 @@ public class PythonPdocPanel extends javax.swing.JPanel implements DocumentListe
         try {
             Properties prop = PythonUtility.getProperties(project, false);
             prop.setProperty("nbproject.pdoc.params", pdocParamsTextField.getText());
-            prop.store(new FileWriter(FileUtil.toFile(project.getProjectDirectory()
-                    .getFileObject("nbproject/project.properties"))), null);
+            PythonUtility.storeProperties(project, prop);
         } catch (IOException ex) {
             Exceptions.printStackTrace(ex);
         }

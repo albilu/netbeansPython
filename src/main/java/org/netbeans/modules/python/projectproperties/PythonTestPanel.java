@@ -1,6 +1,5 @@
 package org.netbeans.modules.python.projectproperties;
 
-import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.Properties;
@@ -293,8 +292,7 @@ public class PythonTestPanel extends javax.swing.JPanel implements DocumentListe
             prop.setProperty("nbproject.test.generator.dir", testGeneratorDirTextField.getText());
             prop.setProperty("nbproject.test.generator.runner", testGeneratorComboBox.getSelectedItem().toString());
             prop.setProperty("nbproject.test.generator.params", testGeneratorParamsTextField.getText());
-            prop.store(new FileWriter(FileUtil.toFile(project.getProjectDirectory()
-                    .getFileObject("nbproject/project.properties"))), null);
+            PythonUtility.storeProperties(project, prop);
         } catch (IOException ex) {
             Exceptions.printStackTrace(ex);
         }

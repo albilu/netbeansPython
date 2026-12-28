@@ -7,9 +7,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiPredicate;
 import org.eclipse.lsp4j.ClientCapabilities;
 import org.eclipse.lsp4j.CompletionItem;
 import org.eclipse.lsp4j.CompletionParams;
@@ -27,6 +29,10 @@ import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.netbeans.api.project.Project;
+import org.openide.filesystems.FileObject;
+import org.openide.filesystems.FileUtil;
+import org.openide.util.Lookup;
 
 import static org.junit.Assert.*;
 
@@ -41,10 +47,8 @@ public class PythonLspInterpreterIntegrationTest {
 
     @Test
     public void sharedServerCompletesLibraryInstalledOnlyInSelectedProjectEnvironment() throws Exception {
-        String serverPython = System.getProperty("python.lsp.test.executable");
-        Assume.assumeTrue("Set python.lsp.test.executable to run the real pylsp integration test",
-                serverPython != null && !serverPython.isBlank());
-        Path root = temporaryFolder.newFolder("project with spaces").toPath();
+        String serverPython = serverPython();
+        Path root = temporaryFolder.newFolder("projet café with spaces").toPath();
         Path environment = root.resolve("project environment");
         run(serverPython, "-m", "venv", "--without-pip", environment.toString());
         String projectPython = environment.resolve(System.getProperty("os.name").startsWith("Windows")
@@ -54,6 +58,25 @@ public class PythonLspInterpreterIntegrationTest {
         Files.writeString(packages.resolve("nb_project_only_library.py"), "project_only_symbol = 42\n");
         assertEquals("None", run(projectPython, "-c", "import importlib.util; print(importlib.util.find_spec('pylsp'))").strip());
         assertEquals("None", run(serverPython, "-c", "import importlib.util; print(importlib.util.find_spec('nb_project_only_library'))").strip());
+        // Selected as Project Properties saves it, then read and checked as the plugin does.
+        FileObject directory = FileUtil.toFileObject(FileUtil.normalizeFile(root.toFile()));
+        Project project = new Project() {
+            @Override public FileObject getProjectDirectory() { return directory; }
+            @Override public Lookup getLookup() { return Lookup.EMPTY; }
+        };
+        Properties properties = PythonUtility.getProperties(project, true);
+        properties.setProperty("nbproject.python_path", projectPython);
+        PythonUtility.storeProperties(project, properties);
+        BiPredicate<String, Map<?, ?>> previousCheck = PythonLspConfiguration.jediCheck;
+        PythonLspConfiguration.jediCheck = (interpreter, envVars) ->
+                PythonLspConfiguration.jediAccepts(serverPython, interpreter, envVars, 30, TimeUnit.SECONDS);
+        String selected;
+        try {
+            selected = PythonLspConfiguration.interpreter(project, PythonLspConfiguration.readSettings());
+        } finally {
+            PythonLspConfiguration.jediCheck = previousCheck;
+        }
+        assertEquals(projectPython, selected);
 
         Process process = new ProcessBuilder(serverPython, "-m", "pylsp")
                 .directory(root.toFile()).redirectError(root.resolve("pylsp.log").toFile()).start();
@@ -85,7 +108,7 @@ public class PythonLspInterpreterIntegrationTest {
             assertFalse("Without the interpreter the server reproduces issue #144",
                     labels(server, completion).contains("project_only_symbol"));
             server.getWorkspaceService().didChangeConfiguration(
-                    PythonLspConfiguration.configuration(defaults, projectPython));
+                    PythonLspConfiguration.configuration(defaults, selected));
             assertTrue("Completion must find the selected interpreter's installed module",
                     labels(server, completion).contains("project_only_symbol"));
 
@@ -110,6 +133,48 @@ public class PythonLspInterpreterIntegrationTest {
                 listening.cancel(true);
             }
         }
+    }
+
+    @Test
+    public void onlyInterpretersThatJediCanStartAreAccepted() throws Exception {
+        String serverPython = serverPython();
+        assertTrue(PythonLspConfiguration.jediAccepts(serverPython, serverPython, null, 30, TimeUnit.SECONDS));
+        assertFalse("Checked with the env_vars that pylsp would use", PythonLspConfiguration.jediAccepts(
+                serverPython, serverPython, Map.of("PYTHONHOME", "/nonexistent"), 30, TimeUnit.SECONDS));
+        Assume.assumeFalse("Uses shell scripts", System.getProperty("os.name").startsWith("Windows"));
+
+        Path copy = temporaryFolder.getRoot().toPath().resolve("python without execute permission");
+        Files.copy(Path.of(serverPython).toRealPath(), copy);
+        assertTrue(copy.toFile().setExecutable(false, false));
+        assertFalse("Not executable", PythonLspConfiguration.jediAccepts(serverPython, copy.toString(), null, 30, TimeUnit.SECONDS));
+
+        Path notPython = script("not python", "exit 0");
+        assertFalse("Not Python", PythonLspConfiguration.jediAccepts(serverPython, notPython.toString(), null, 30, TimeUnit.SECONDS));
+
+        Path pid = temporaryFolder.getRoot().toPath().resolve("hanging.pid");
+        Path hanging = script("hanging python", "echo $$ > '" + pid + "'\nexec sleep 60");
+        long start = System.nanoTime();
+        assertFalse("Hangs", PythonLspConfiguration.jediAccepts(serverPython, hanging.toString(), null, 3, TimeUnit.SECONDS));
+        assertTrue("Gave up after the timeout", System.nanoTime() - start < TimeUnit.SECONDS.toNanos(20));
+        ProcessHandle interpreter = ProcessHandle.of(Long.parseLong(Files.readString(pid).strip())).orElse(null);
+        for (int i = 0; i < 50 && interpreter != null && interpreter.isAlive(); i++) {
+            Thread.sleep(100);
+        }
+        assertFalse("The interpreter that did not answer is stopped", interpreter != null && interpreter.isAlive());
+    }
+
+    private static String serverPython() {
+        String serverPython = System.getProperty("python.lsp.test.executable");
+        Assume.assumeTrue("Set python.lsp.test.executable to run the real pylsp integration test",
+                serverPython != null && !serverPython.isBlank());
+        return serverPython;
+    }
+
+    private Path script(String name, String body) throws Exception {
+        Path script = temporaryFolder.getRoot().toPath().resolve(name);
+        Files.writeString(script, "#!/bin/sh\n" + body + "\n");
+        assertTrue(script.toFile().setExecutable(true));
+        return script;
     }
 
     private List<String> labels(LanguageServer server, CompletionParams params) throws Exception {

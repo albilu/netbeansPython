@@ -2,7 +2,6 @@ package org.netbeans.modules.python.projectproperties;
 
 import com.electronwill.nightconfig.core.file.FileConfig;
 import java.io.File;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.HashSet;
@@ -244,8 +243,7 @@ public class PythonGeneralPanel extends javax.swing.JPanel implements DocumentLi
             Properties prop = PythonUtility.getProperties(project, false);
             prop.setProperty("nbproject.python_path", selectedItem != null
                     ? ((Pair) selectedItem).second().toString() : "");
-            prop.store(new FileWriter(FileUtil.toFile(project.getProjectDirectory()
-                    .getFileObject("nbproject/project.properties"))), null);
+            PythonUtility.storeProperties(project, prop);
             PythonLspConfiguration.configureProject(project);
         } catch (IOException ex) {
             Exceptions.printStackTrace(ex);
