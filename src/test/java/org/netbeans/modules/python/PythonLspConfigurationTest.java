@@ -233,6 +233,27 @@ public class PythonLspConfigurationTest {
     }
 
     @Test
+    public void serverStartingOnNewDefaultDoesNotHideTheChangeFromExistingServers() throws Exception {
+        String first = interpreterFile("default A");
+        String second = interpreterFile("default B");
+        List<DidChangeConfigurationParams> existing = new ArrayList<>();
+        List<DidChangeConfigurationParams> newcomer = new ArrayList<>();
+        withDefaultPlatform(first, () -> start(project(""), existing));
+        assertEquals(first, environment(last(existing)));
+
+        // Model the order during the debounce delay without depending on wall-clock timing.
+        // platforms.json already contains B when the new server starts, before the queued refresh runs.
+        withDefaultPlatform(second, () -> {
+            start(project(""), newcomer);
+            assertEquals(second, environment(last(newcomer)));
+            PythonLspConfiguration.platformsChanged();
+            PythonLspConfiguration.waitForPendingUpdates();
+            assertEquals(second, environment(last(existing)));
+            assertEquals(second, environment(last(newcomer)));
+        });
+    }
+
+    @Test
     public void changingTheDefaultPlatformReconfiguresTheServersThatUseIt() throws Exception {
         String first = interpreterFile("first default");
         String second = interpreterFile("second default");

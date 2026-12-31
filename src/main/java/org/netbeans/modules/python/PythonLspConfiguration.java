@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -68,8 +69,12 @@ public final class PythonLspConfiguration {
     /** Whether pylsp's Jedi can use an interpreter with the given env_vars (null: its own); replaced in tests. */
     static volatile BiPredicate<String, Map<?, ?>> jediCheck = (interpreter, envVars) -> jediAccepts(
             PythonUtility.getLspPythonExe(), interpreter, envVars, JEDI_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-    /** The default platform's interpreter when a server last used it ("" if there was none), else null. */
-    private static volatile String defaultPlatformUsed;
+    /**
+     * Defaults observed since the last platform refresh. During the debounce
+     * delay a newly initialized server can already use the new default while
+     * older servers still use the previous one. An empty path means no default.
+     */
+    private static final Set<String> DEFAULTS_USED = ConcurrentHashMap.newKeySet();
 
     static {
         // NetBeans fires this after it has initialized a server and published its bindings.
@@ -148,14 +153,12 @@ public final class PythonLspConfiguration {
 
     /** Servers that use the default platform get its new interpreter; the others keep theirs. */
     private static void reconfigureIfDefaultPlatformChanged() {
-        String used = defaultPlatformUsed;
-        String current = defaultPlatform();
-        if (used == null || used.equals(current)) {
+        if (DEFAULTS_USED.isEmpty() || DEFAULTS_USED.equals(Set.of(defaultPlatform()))) {
             return;
         }
-        defaultPlatformUsed = current;
         try {
             Map<String, Object> settings = readSettings();
+            DEFAULTS_USED.clear();
             running().forEach((bindings, project) -> configure(bindings, project, settings));
         } catch (IOException ex) {
             Exceptions.printStackTrace(ex);
@@ -195,7 +198,7 @@ public final class PythonLspConfiguration {
                     return null;
                 }
                 interpreter = defaultPlatform();
-                defaultPlatformUsed = interpreter;
+                DEFAULTS_USED.add(interpreter);
             }
             if (interpreter.isBlank()) {
                 return null;
