@@ -1,6 +1,5 @@
 package org.netbeans.modules.python.projectproperties;
 
-import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.Properties;
@@ -141,8 +140,7 @@ public class PythonRunPanel extends javax.swing.JPanel implements DocumentListen
             Properties prop = PythonUtility.getProperties(project, false);
             prop.setProperty("nbproject.run.script", scriptTextField.getText());
             prop.setProperty("nbproject.run.params", paramsTextField.getText());
-            prop.store(new FileWriter(FileUtil.toFile(project.getProjectDirectory()
-                    .getFileObject("nbproject/project.properties"))), null);
+            PythonUtility.storeProperties(project, prop);
         } catch (IOException ex) {
             Exceptions.printStackTrace(ex);
         }
